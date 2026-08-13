@@ -754,9 +754,14 @@ impl Term {
     ///
     /// Two cases break that uniformity:
     /// * Nothing was evicted (alt screen, or a `?2026` sync-frame redraw whose
-    ///   eviction is suppressed). Scrollback did not move, so only grid points
-    ///   shift, and the row that fell off the top is gone for good — a point
-    ///   landing above the grid no longer has any text and the selection dies.
+    ///   eviction is suppressed). The evicted row was DESTROYED, so the grid
+    ///   still moves up one but scrollback does not move AT ALL. Shifting a
+    ///   scrollback point here is what made a selection walk off its text one
+    ///   row per repaint — and, once both ends went negative, deleted it
+    ///   outright. Claude Code repaints continuously, which is why a selection
+    ///   in its history could neither be made nor held while a plain shell was
+    ///   fine. So only GRID points move, and only a point whose own row was the
+    ///   destroyed one loses its text.
     /// * A partial scroll region. Only some rows moved; no single shift is
     ///   correct, so the selection is dropped rather than left pointing at text
     ///   the user never selected.
@@ -771,20 +776,40 @@ impl Term {
             self.selection = None;
             return;
         }
-        // Oldest line still backed by real text.
-        let oldest = if evicted_to_scrollback {
-            -(self.scrollback.len() as i32)
-        } else {
-            0
-        };
+        if evicted_to_scrollback {
+            // Both spaces moved by one — a uniform shift keeps every point on
+            // its text. Oldest line still backed by real text is the far end of
+            // scrollback (which the push may itself have trimmed at capacity).
+            let oldest = -(self.scrollback.len() as i32);
+            let Some(sel) = self.selection.as_mut() else {
+                return;
+            };
+            sel.anchor.point.line.0 -= 1;
+            sel.active.point.line.0 -= 1;
+            let newest = sel.anchor.point.line.0.max(sel.active.point.line.0);
+            // Entirely scrolled off the far end of history — nothing left to show.
+            if newest < oldest {
+                self.selection = None;
+            }
+            return;
+        }
+        // Destroyed, not evicted: scrollback is untouched, so scrollback points
+        // (`line < 0`) must stay exactly where they are. Grid points move up
+        // one; an endpoint standing ON the destroyed row (`line == 0`) has no
+        // text any more, so the selection dies rather than sliding onto a
+        // scrollback row it never covered.
         let Some(sel) = self.selection.as_mut() else {
             return;
         };
-        sel.anchor.point.line.0 -= 1;
-        sel.active.point.line.0 -= 1;
-        let newest = sel.anchor.point.line.0.max(sel.active.point.line.0);
-        // Entirely scrolled off the far end of history — nothing left to show.
-        if newest < oldest {
+        let mut endpoint_destroyed = false;
+        for end in [&mut sel.anchor, &mut sel.active] {
+            match end.point.line.0.cmp(&0) {
+                std::cmp::Ordering::Greater => end.point.line.0 -= 1,
+                std::cmp::Ordering::Equal => endpoint_destroyed = true,
+                std::cmp::Ordering::Less => {}
+            }
+        }
+        if endpoint_destroyed {
             self.selection = None;
         }
     }
@@ -2864,6 +2889,85 @@ mod tests {
             t.selection_to_string().as_deref(),
             Some("MARKER"),
             "selection must follow its text down into scrollback"
+        );
+    }
+
+    /// THE Claude-pane selection bug. A synchronized redraw evicts a row that
+    /// is DESTROYED rather than pushed to scrollback (it is repaint state). The
+    /// grid then moves up by one but scrollback does not move at all — so a
+    /// selection anchored in SCROLLBACK must not move either.
+    ///
+    /// The old code shifted BOTH ends by -1 on every eviction regardless, so
+    /// each suppressed eviction slid a scrollback selection one row further off
+    /// its text. A quiet shell never triggers it; Claude Code repaints
+    /// continuously, so a selection made in its history visibly walks away —
+    /// "the selected area moves with scroll".
+    #[test]
+    fn a_suppressed_eviction_does_not_move_a_scrollback_selection() {
+        let mut t = Term::new(5, 20);
+        let mut p = crate::Processor::new();
+        p.parse_bytes(&mut t, b"MARKER\r\n");
+        for _ in 0..6 {
+            p.parse_bytes(&mut t, b"filler\r\n");
+        }
+        assert!(t.scrollback_len() > 0, "fixture: MARKER must be in scrollback");
+
+        let mut sel = Selection::new(
+            SelectionType::Simple,
+            Point::new(Line(-(t.scrollback_len() as i32)), Column(0)),
+            Side::Left,
+        );
+        sel.update(
+            Point::new(Line(-(t.scrollback_len() as i32)), Column(5)),
+            Side::Right,
+        );
+        t.selection = Some(sel);
+        assert_eq!(
+            t.selection_to_string().as_deref(),
+            Some("MARKER"),
+            "fixture broken: selection should start on the marker"
+        );
+
+        // A repaint frame: rewrite the rows already on screen and let the last
+        // linefeed scroll once. That eviction is suppressed (repaint state), so
+        // nothing is appended to scrollback.
+        let before = t.scrollback_len();
+        p.parse_bytes(
+            &mut t,
+            b"\x1b[?2026h\x1b[5A\x1b[JR0\r\nR1\r\nR2\r\nR3\r\nR4\r\n\x1b[?2026l",
+        );
+        assert_eq!(before, t.scrollback_len(), "fixture: the eviction must be suppressed");
+
+        assert_eq!(
+            t.selection_to_string().as_deref(),
+            Some("MARKER"),
+            "a suppressed eviction moved the scrollback selection off its text"
+        );
+    }
+
+    /// Peer of the case above for the eviction that DOES reach scrollback: both
+    /// spaces move by exactly one, so the uniform shift is what keeps the
+    /// selection on its text.
+    #[test]
+    fn a_real_eviction_keeps_a_scrollback_selection_on_its_text() {
+        let mut t = Term::new(5, 20);
+        let mut p = crate::Processor::new();
+        p.parse_bytes(&mut t, b"MARKER\r\n");
+        for _ in 0..6 {
+            p.parse_bytes(&mut t, b"filler\r\n");
+        }
+        let depth = -(t.scrollback_len() as i32);
+        let mut sel =
+            Selection::new(SelectionType::Simple, Point::new(Line(depth), Column(0)), Side::Left);
+        sel.update(Point::new(Line(depth), Column(5)), Side::Right);
+        t.selection = Some(sel);
+
+        p.parse_bytes(&mut t, b"more\r\nmore\r\n");
+
+        assert_eq!(
+            t.selection_to_string().as_deref(),
+            Some("MARKER"),
+            "selection must ride along when rows really are appended to scrollback"
         );
     }
 

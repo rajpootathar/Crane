@@ -680,6 +680,31 @@ impl Element for GridElement {
                     // drag at the same pixel. Without this the selection stays
                     // pinned to the cell it had before the scroll and the user
                     // can't select past one screenful by scrolling.
+                    // A drag flag that outlived its LeftMouseUp — a release this
+                    // element never saw — turns every later wheel event into a
+                    // selection drag, so the highlight follows the scroll with no
+                    // button held. That is the reported "the selected area moves
+                    // with scroll". The OS is the authority on whether a button is
+                    // actually down, so ask it and clear the stale flag instead of
+                    // extending a selection the user is not making. (Only macOS can
+                    // answer; elsewhere `os_buttons_down` returns 0, so the check is
+                    // skipped rather than disabling the re-issue outright.)
+                    if self.mouse_dragging.get()
+                        && cfg!(target_os = "macos")
+                        && os_buttons_down() & 1 == 0
+                    {
+                        self.mouse_dragging.set(false);
+                        if let Some(auto) = self.sel_autoscroll.as_ref() {
+                            auto.set(None);
+                        }
+                        if scroll_trace() {
+                            eprintln!(
+                                "[sel-wheel] t={:.1}ms cleared STRANDED drag flag \
+                                 (OS reports no button down)",
+                                trace_epoch().elapsed().as_secs_f64() * 1e3,
+                            );
+                        }
+                    }
                     if self.mouse_dragging.get() {
                         if let Some(sel_cb) = self.mouse_sel_cb.as_ref() {
                             let (row, col, side) = pos_to_cell(position);
