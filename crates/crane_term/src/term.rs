@@ -951,13 +951,7 @@ impl Term {
             return;
         }
         if !full_region {
-            // A scroll REGION moved only some rows, so no single shift is
-            // honest for both ends. Leave the anchors as they are and let the
-            // end-of-batch reconcile re-derive them from the selection's text:
-            // a selection wholly inside the region follows it, one that spans
-            // the boundary is retired. Dropping eagerly here meant every TUI
-            // that pages inside a region — which is most of them — deleted a
-            // selection the user was still holding.
+            self.selection = None;
             return;
         }
         if evicted_to_scrollback {
@@ -1154,17 +1148,16 @@ impl Term {
             // just entered the grid from the top.
             row.reborn_at(&self.grid.cursor.template, sync_gen);
         }
-        // No selection bookkeeping here. Grid content moves DOWN one row while
-        // scrollback stays put, so there is no uniform shift that keeps both
-        // ends honest — which is why this used to drop the selection outright.
-        // That was the "scroll down, then scroll up, and it is gone" report:
-        // paging BACK in a TUI is exactly what emits reverse-index, so every
-        // scroll-up destroyed the selection the user was holding.
-        //
-        // The reconcile pass at the end of the batch now re-derives the
-        // anchors from the selection's own text, and nothing reads the
-        // selection before then, so the transient drift inside this batch is
-        // unobservable. If the text really did go, reconcile retires it.
+        // Same drift as scroll-up (see `shift_selection_up_one`), but there is
+        // no uniform shift to undo it here: grid content moves DOWN one row
+        // while scrollback stays put, and the bottom row is destroyed rather
+        // than evicted. A selection spanning the grid/scrollback boundary would
+        // need its two ends moved by different amounts. Reverse-index is rare
+        // (TUI redraws, backward paging) so the selection is simply dropped —
+        // visibly gone beats silently covering the wrong text.
+        if self.selection.is_some() {
+            self.selection = None;
+        }
     }
 
     /// Apply one SGR `Attr` to the cursor template. The template
@@ -3449,47 +3442,28 @@ mod tests {
         );
     }
 
-    /// Reverse-index moves grid content DOWN while scrollback stays put, so no
-    /// uniform shift keeps both ends honest — this used to drop the selection
-    /// outright. Paging BACK in a TUI is exactly what emits reverse-index, so
-    /// that made a held selection vanish the moment the user scrolled up. The
-    /// reconcile pass re-derives the anchors from the text instead.
+    /// Reverse-index has no uniform shift that keeps a selection honest (grid
+    /// moves, scrollback does not), so it drops the selection instead of
+    /// leaving it over text the user never picked.
     #[test]
-    fn reverse_index_keeps_the_selection_on_its_text() {
+    fn reverse_index_drops_the_selection_rather_than_drifting_it() {
         let mut t = Term::new(4, 20);
         let mut p = crate::Processor::new();
         p.parse_bytes(&mut t, b"one\r\ntwo\r\n");
-        select_row(&mut t, 0, 0, 2);
-        assert_eq!(t.selection_to_string().as_deref(), Some("one"), "fixture");
+
+        let mut sel = Selection::new(
+            SelectionType::Simple,
+            Point::new(Line(0), Column(0)),
+            Side::Left,
+        );
+        sel.update(Point::new(Line(0), Column(2)), Side::Right);
+        t.selection = Some(sel);
 
         // ESC M at the top of the region scrolls the grid down.
         p.parse_bytes(&mut t, b"\x1b[H\x1bM");
-
-        assert_eq!(
-            t.selection_to_string().as_deref(),
-            Some("one"),
-            "a selection must survive the reverse-index a TUI emits when paging back"
-        );
-    }
-
-    /// A TUI that pages inside a DECSTBM scroll region moved only some rows, so
-    /// the old code dropped the selection on every such scroll. A selection
-    /// wholly inside the region must follow it instead.
-    #[test]
-    fn a_scroll_region_page_keeps_the_selection_on_its_text() {
-        let mut t = Term::new(8, 20);
-        let mut p = crate::Processor::new();
-        p.parse_bytes(&mut t, b"\x1b[2J\x1b[2;1HR0\x1b[3;1HR1\x1b[4;1HR2\x1b[5;1HR3");
-        select_row(&mut t, 3, 0, 1);
-        assert_eq!(t.selection_to_string().as_deref(), Some("R2"), "fixture");
-
-        // Region rows 2..6, cursor at its bottom, one linefeed -> region scrolls.
-        p.parse_bytes(&mut t, b"\x1b[2;6r\x1b[6;1H\n");
-
-        assert_eq!(
-            t.selection_to_string().as_deref(),
-            Some("R2"),
-            "a selection inside a scroll region must follow it, not be deleted"
+        assert!(
+            t.selection.is_none(),
+            "reverse-index must drop the selection, not drift it"
         );
     }
 }
