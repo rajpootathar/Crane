@@ -817,7 +817,9 @@ impl Term {
         let mut evicted_to_scrollback = false;
         if !self.mode.contains(TermMode::ALT_SCREEN) {
             let preserve = !self.in_sync_frame
-                || evicted.written_in_gen != self.current_sync_gen;
+                || evicted.written_in_gen != self.current_sync_gen
+                || evicted.born_in_gen == self.current_sync_gen
+                || !evicted.pre_frame_occupied;
             if preserve {
                 self.scrollback.push(evicted);
                 evicted_to_scrollback = true;
@@ -835,7 +837,10 @@ impl Term {
         let bottom = region.end.saturating_sub(1);
         let sync_gen = self.current_sync_gen;
         if let Some(row) = self.grid.rows.get_mut(bottom) {
-            row.reset_at(&self.grid.cursor.template, sync_gen);
+            // BIRTH, not an in-place reset: this blank row just entered the
+            // grid. Content written into it during this same sync frame is new
+            // output, and `preserve` above keeps it when it scrolls off.
+            row.reborn_at(&self.grid.cursor.template, sync_gen);
         }
     }
 
@@ -859,7 +864,9 @@ impl Term {
             self.grid.rows.swap(r, r - 1);
         }
         if let Some(row) = self.grid.rows.get_mut(region.start) {
-            row.reset_at(&self.grid.cursor.template, sync_gen);
+            // Peer of the bottom-row birth in `scroll_up_one`: this blank row
+            // just entered the grid from the top.
+            row.reborn_at(&self.grid.cursor.template, sync_gen);
         }
         // Same drift as scroll-up (see `shift_selection_up_one`), but there is
         // no uniform shift to undo it here: grid content moves DOWN one row
@@ -3184,3 +3191,4 @@ fn append_row_ansi(out: &mut String, row: &Row, prev: &mut CellStyle) {
         out.push(ch);
     }
 }
+

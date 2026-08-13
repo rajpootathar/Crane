@@ -355,4 +355,134 @@ mod tests {
             "redraw of existing rows must not duplicate them into scrollback"
         );
     }
+
+    /// Text of every scrollback row, trailing blanks trimmed per row.
+    fn scrollback_text(term: &Term) -> Vec<String> {
+        term.scrollback
+            .iter()
+            .map(|r| {
+                r.cells
+                    .iter()
+                    .map(|c| c.ch)
+                    .collect::<String>()
+                    .trim_end()
+                    .to_string()
+            })
+            .collect()
+    }
+
+    /// THE history-loss bug: a TUI that emits MORE THAN ONE SCREENFUL inside a
+    /// single `?2026h … ?2026l` block (Ink flushing a tall frame, or Claude Code
+    /// printing a long message) must keep every line that scrolls away.
+    ///
+    /// Before the `born_in_gen` / `pre_frame_occupied` row tags, the eviction
+    /// gate saw only "this row was written during the current sync frame" and
+    /// dropped ALL of it: 200 lines in one frame produced ZERO scrollback rows.
+    /// That is what emptied the user's history — in the live pane and in the
+    /// persisted session snapshot alike.
+    #[test]
+    fn a_tall_frame_inside_one_sync_block_keeps_every_scrolled_line() {
+        let mut term = Term::new(10, 80);
+        let mut proc_ = Processor::new();
+
+        proc_.parse_bytes(&mut term, b"\x1b[?2026h");
+        for i in 0..200 {
+            proc_.parse_bytes(&mut term, format!("line {i}\r\n").as_bytes());
+        }
+        proc_.parse_bytes(&mut term, b"\x1b[?2026l");
+
+        let sb = scrollback_text(&term);
+        assert_eq!(
+            sb.len(),
+            191,
+            "every line that scrolled off the 10-row screen must be in scrollback"
+        );
+        assert_eq!(sb.first().map(String::as_str), Some("line 0"), "from the very first line");
+        assert_eq!(sb.last().map(String::as_str), Some("line 190"));
+    }
+
+    /// The same content emitted WITHOUT sync framing is the baseline the case
+    /// above must match exactly — synchronized output is a presentation hint,
+    /// never a licence to discard history.
+    #[test]
+    fn sync_framing_does_not_change_how_much_history_survives() {
+        let run = |sync: bool| {
+            let mut term = Term::new(10, 80);
+            let mut proc_ = Processor::new();
+            if sync {
+                proc_.parse_bytes(&mut term, b"\x1b[?2026h");
+            }
+            for i in 0..200 {
+                proc_.parse_bytes(&mut term, format!("line {i}\r\n").as_bytes());
+            }
+            if sync {
+                proc_.parse_bytes(&mut term, b"\x1b[?2026l");
+            }
+            scrollback_text(&term)
+        };
+        assert_eq!(run(true), run(false), "sync-framed output must scroll back identically");
+    }
+
+    /// A frame that ERASES the previous frame's rows and repaints them (the
+    /// real Ink update: cursor-up, `ESC[J`, rewrite) must still not push copies
+    /// of still-visible rows into scrollback. Guards the duplicate-splash fix
+    /// against the new "was this row empty at frame start?" clause: the rows
+    /// here were OCCUPIED before the erase, so the erase must not launder them
+    /// into looking new.
+    #[test]
+    fn an_erase_then_repaint_frame_still_does_not_pollute_scrollback() {
+        let mut term = Term::new(5, 10);
+        let mut proc_ = Processor::new();
+        proc_.parse_bytes(&mut term, b"r0\r\nr1\r\nr2\r\nr3\r\nr4");
+        let before = term.scrollback.len();
+
+        proc_.parse_bytes(
+            &mut term,
+            b"\x1b[?2026h\x1b[5A\x1b[J\
+              R0\r\nR1\r\nR2\r\nR3\r\nR4\
+              \x1b[?2026l",
+        );
+
+        assert_eq!(
+            term.scrollback.len(),
+            before,
+            "erase-then-repaint of visible rows must not reach scrollback"
+        );
+    }
+
+    /// A frame that repaints its UI region AND appends new output: the appended
+    /// lines that scroll away must survive.
+    ///
+    /// KNOWN RESIDUAL: the rows that were OCCUPIED at frame start (here the old
+    /// UI region, erased then written over) are still classified as repaint, so
+    /// the first few appended lines that land in them are dropped — `msg 0..3`
+    /// below. Everything from the first row BORN by scrolling onward survives.
+    /// The loss is therefore bounded by the repainted region's height per frame,
+    /// not by the length of the output, which is what made the old rule lose
+    /// EVERYTHING. Closing that last gap needs cross-frame duplicate detection.
+    #[test]
+    fn a_frame_that_repaints_and_then_appends_keeps_the_appended_tail() {
+        let mut term = Term::new(5, 20);
+        let mut proc_ = Processor::new();
+        proc_.parse_bytes(&mut term, b"u0\r\nu1\r\nu2\r\nu3\r\nu4");
+
+        proc_.parse_bytes(&mut term, b"\x1b[?2026h\x1b[5A\x1b[JUI\r\n");
+        for i in 0..20 {
+            proc_.parse_bytes(&mut term, format!("msg {i}\r\n").as_bytes());
+        }
+        proc_.parse_bytes(&mut term, b"\x1b[?2026l");
+
+        let sb = scrollback_text(&term);
+        for i in 4..16 {
+            let want = format!("msg {i}");
+            assert!(
+                sb.contains(&want),
+                "appended line {want:?} must be in scrollback, got {sb:?}"
+            );
+        }
+        assert!(
+            !sb.iter().any(|r| r == "UI"),
+            "the repainted UI row must NOT reach scrollback, got {sb:?}"
+        );
+    }
 }
