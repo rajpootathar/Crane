@@ -1744,6 +1744,17 @@ impl CraneShellView {
         // discovered projects/worktrees) keep their load order at the end.
         if let Some(order) = saved_state.as_ref().map(|s| s.sidebar_order.clone()) {
             if !order.is_empty() {
+                // Seed the Workspaces the SHALLOW load cannot see — every
+                // Workspace created since session.json was last written lives
+                // only in `git worktree list`, which is polled long after the
+                // restore below has resolved the saved tab lists by checkout
+                // path. Without this their Tabs / terminals / File Tabs are
+                // dropped on launch. See `seed_persisted_worktrees`.
+                crate::app::projects::seed_persisted_worktrees(
+                    &mut projects,
+                    &order,
+                    &crate::app::projects::checkout_exists,
+                );
                 let p_rank: HashMap<&str, usize> = order
                     .iter()
                     .enumerate()

@@ -623,6 +623,61 @@ pub fn load_one_shallow(
     projects
 }
 
+/// Re-materialise the Workspaces that the shallow load cannot know about.
+///
+/// `load_projects_shallow` forks ZERO `git` subprocesses, so a Project's
+/// Workspace list comes from `session.json` alone (plus one default Workspace
+/// for a user-added folder). Every Workspace created since — via Crane's
+/// "+ Workspace" or a plain `git worktree add` — exists only in `git worktree
+/// list`, which is polled asynchronously long AFTER the shell's restore pass
+/// has already resolved the saved tab lists by checkout path. Those Workspaces
+/// were therefore absent from the restore's path index, so their Tabs,
+/// terminal snapshots and File Tabs were silently dropped on launch — and,
+/// because `save` rebuilds the state file from the LIVE tree, erased from disk
+/// on the next quit.
+///
+/// The persisted sidebar order already records every Workspace path per
+/// Project, so it doubles as the structural record the shallow load is missing.
+/// Seed from it here, before the ordering sort and before restore: each path
+/// that still looks like a checkout gets a row with the folder-name fallback
+/// label (the branch label and diff/dirty badges fill in from the async git
+/// scan / worktree poll, exactly as for a session.json Workspace).
+///
+/// `is_checkout` is injected for testability; production passes
+/// `checkout_exists`. A path that no longer passes it is NOT seeded, so a
+/// pruned worktree can't come back as a phantom row.
+pub fn seed_persisted_worktrees(
+    projects: &mut [ProjectNode],
+    order: &[(String, Vec<String>)],
+    is_checkout: &dyn Fn(&str) -> bool,
+) {
+    for p in projects.iter_mut() {
+        let Some((_, saved)) = order.iter().find(|(pp, _)| pp == &p.path) else {
+            continue;
+        };
+        for wpath in saved {
+            if p.worktrees.iter().any(|w| &w.path == wpath) || !is_checkout(wpath) {
+                continue;
+            }
+            p.worktrees.push(WorktreeNode {
+                name: basename_of(Path::new(wpath)),
+                path: wpath.clone(),
+                tabs: Vec::new(),
+                diff_stat: (0, 0),
+                dirty: false,
+            });
+        }
+    }
+}
+
+/// Production predicate for `seed_persisted_worktrees`: the path is a directory
+/// AND carries a `.git` entry (a linked worktree has a `.git` FILE, the primary
+/// checkout a directory). Pure `fs::metadata` — no `git` subprocess.
+pub fn checkout_exists(path: &str) -> bool {
+    let p = Path::new(path);
+    p.is_dir() && p.join(".git").exists()
+}
+
 fn load_projects_core(
     added: &[crate::app::persist::AddedProject],
     removed: &[String],
@@ -783,6 +838,51 @@ pub fn scan_paths(projects: &[ProjectNode]) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A Workspace that exists only because `git worktree list` reported it —
+    /// i.e. one created after `session.json` was last written — must be back in
+    /// the tree BEFORE restore resolves the saved tab lists by path, or its
+    /// Tabs, terminals and File Tabs are dropped on launch (and erased from the
+    /// state file on the next quit).
+    #[test]
+    fn persisted_worktrees_are_seeded_before_restore() {
+        let mut projects = vec![node("nomli", "/p/nomli", None, "/p/nomli")];
+        let order = vec![(
+            "/p/nomli".to_string(),
+            vec!["/p/nomli".to_string(), "/p/nomli-wt/site-builder".to_string()],
+        )];
+        seed_persisted_worktrees(&mut projects, &order, &|_| true);
+        let paths: Vec<&str> = projects[0].worktrees.iter().map(|w| w.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            vec!["/p/nomli", "/p/nomli-wt/site-builder"],
+            "a git-discovered Workspace must be re-materialised from the saved order"
+        );
+        assert_eq!(projects[0].worktrees[1].name, "site-builder", "row falls back to the basename");
+    }
+
+    /// A saved Workspace whose checkout is gone (worktree removed / pruned
+    /// between runs) must NOT be resurrected as a phantom sidebar row.
+    #[test]
+    fn a_vanished_workspace_is_not_seeded() {
+        let mut projects = vec![node("nomli", "/p/nomli", None, "/p/nomli")];
+        let order = vec![(
+            "/p/nomli".to_string(),
+            vec!["/p/nomli".to_string(), "/p/nomli-wt/gone".to_string()],
+        )];
+        seed_persisted_worktrees(&mut projects, &order, &|p| p == "/p/nomli");
+        assert_eq!(projects[0].worktrees.len(), 1, "a dead checkout must stay out of the tree");
+    }
+
+    /// Seeding is idempotent: a Workspace the shallow load already produced is
+    /// never duplicated (the primary checkout is in the saved order too).
+    #[test]
+    fn seeding_never_duplicates_an_existing_workspace() {
+        let mut projects = vec![node("nomli", "/p/nomli", None, "/p/nomli")];
+        let order = vec![("/p/nomli".to_string(), vec!["/p/nomli".to_string()])];
+        seed_persisted_worktrees(&mut projects, &order, &|_| true);
+        assert_eq!(projects[0].worktrees.len(), 1);
+    }
 
     fn node(name: &str, path: &str, group: Option<&str>, wt: &str) -> ProjectNode {
         ProjectNode {
