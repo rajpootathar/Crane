@@ -512,6 +512,9 @@ impl TerminalView {
         if let Some(sel) = t.selection.as_mut() {
             sel.update(pt, side);
         }
+        // Re-stamp: the user is still driving this gesture, so the anchors and
+        // the text agree right now. See `Term::restamp_selection`.
+        t.restamp_selection();
         drop(t);
         (self.wake)();
     }
@@ -577,6 +580,7 @@ impl TerminalView {
         let mut sel = Selection::new(SelectionType::Simple, start, Side::Left);
         sel.update(end, Side::Right);
         t.selection = Some(sel);
+        t.restamp_selection();
         drop(t);
         (self.wake)();
     }
@@ -819,6 +823,7 @@ impl View for TerminalView {
                             if let Some(sel) = t.selection.as_mut() {
                                 sel.update(pt, side);
                             }
+                            t.restamp_selection();
                             drop(t);
                             (sel_wake)();
                             return;
@@ -846,6 +851,7 @@ impl View for TerminalView {
                             SelectionType::Simple
                         };
                         t.selection = Some(Selection::new(kind, pt, side));
+                        t.restamp_selection();
                         drop(t);
                         (sel_wake)();
                     }
@@ -861,6 +867,7 @@ impl View for TerminalView {
                         if let Some(ref mut sel) = t.selection {
                             sel.update(pt, side);
                         }
+                        t.restamp_selection();
                         // CRANE_SCROLL_TRACE=1: the selection ITSELF, not just
                         // the pointer. `anchor` must stay put while `active`
                         // moves — an anchor whose line changes between events is

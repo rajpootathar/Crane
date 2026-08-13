@@ -384,6 +384,10 @@ impl Term {
         self.grid.display_offset = self.grid.display_offset.min(self.scrollback.len());
 
         self.mark_dirty();
+        // Reflow re-splits scrollback and grid, so every line number a
+        // selection holds was just re-based. This is the other half of the
+        // reconcile chokepoint — resize does not go through the parser.
+        self.reconcile_selection();
     }
 
     fn mark_dirty(&mut self) {
@@ -537,6 +541,18 @@ impl Term {
     /// command yield identical text.
     pub fn selection_range(&self) -> Option<SelectionRange> {
         let sel = self.selection.as_ref()?;
+        // STALE: the last reconcile pass could not find this selection's text.
+        // Paint nothing and copy nothing while it waits out its grace period —
+        // a highlight over text the user never picked is worse than none.
+        if sel.unmatched_passes > 0 {
+            return None;
+        }
+        self.range_of(sel)
+    }
+
+    /// Materialize ANY selection against the live grid — the shared body of
+    /// [`Self::selection_range`] and the re-anchor probe below.
+    fn range_of(&self, sel: &Selection) -> Option<SelectionRange> {
         let cols = self.grid.columns;
         match sel.kind {
             SelectionType::Simple | SelectionType::Block => Some(sel.to_range()),
@@ -562,6 +578,143 @@ impl Term {
             }
         }
     }
+
+    /// Per-row text the selection would cover if both endpoints moved down by
+    /// `delta` rows, clipped to the selection's own column bounds and joined
+    /// with `\u{1}`. `None` when any covered line has no row — that is what
+    /// separates "this text no longer exists" from "this text moved".
+    ///
+    /// Deliberately NOT [`Self::selection_to_string`]: that merges WRAPLINE
+    /// rows and trims trailing blanks, and a TUI rewrites exactly those flags
+    /// while repainting, which would report a mismatch for text that never
+    /// changed.
+    fn selection_text_at_shift(&self, delta: i32) -> Option<String> {
+        let sel = self.selection.as_ref()?;
+        let mut probe = sel.clone();
+        probe.anchor.point.line.0 += delta;
+        probe.active.point.line.0 += delta;
+        // Materialize through the same path the renderer uses, so Semantic /
+        // Lines keep expanding against the live grid rather than freezing
+        // whatever expansion the original click produced.
+        let range = self.range_of(&probe)?;
+        let alt = self.mode.contains(TermMode::ALT_SCREEN);
+        let mut out = String::new();
+        for line in range.start.line.0..=range.end.line.0 {
+            // `?1049h` only sets a mode bit — there is no second grid — so on
+            // the alt screen a negative line would read primary-screen
+            // scrollback that is not on display. Treat it as "no row".
+            if alt && line < 0 {
+                return None;
+            }
+            let row = self.row_at(line)?;
+            for (col, cell) in row.cells.iter().enumerate() {
+                if range.contains(Point::new(Line(line), Column(col))) {
+                    out.push(if cell.ch == '\0' { ' ' } else { cell.ch });
+                }
+            }
+            out.push('\u{1}');
+        }
+        Some(out)
+    }
+
+    /// Stamp the selection's fingerprint from the live grid. Call after every
+    /// USER gesture that creates or extends a selection — that is the one
+    /// moment the anchors and the text are known to agree.
+    pub fn restamp_selection(&mut self) {
+        let Some(text) = self.selection_text_at_shift(0) else {
+            return;
+        };
+        if let Some(sel) = self.selection.as_mut() {
+            sel.fingerprint = text;
+            sel.unmatched_passes = 0;
+        }
+    }
+
+    /// Restore the invariant "a selection covers the text it was made on, or it
+    /// does not exist" — once per parsed batch and after a resize.
+    ///
+    /// The anchors are an ADDRESS. A TUI that repaints by absolute cursor
+    /// positioning changes what lives at an address without any scroll to hook,
+    /// so address maintenance alone cannot hold the invariant: the highlight
+    /// sits still while the text slides underneath it. Here the fingerprint is
+    /// the identity and the address is re-derived from it:
+    ///
+    /// 1. the text at the current anchors still matches — done, one compare;
+    /// 2. otherwise search outward for a UNIQUE vertical shift that matches and
+    ///    move both endpoints by it (the text moved — follow it);
+    /// 3. otherwise mark the selection stale, and retire it once it has been
+    ///    unfindable for [`Self::SELECTION_GRACE_PASSES`] passes.
+    ///
+    /// Rigid and vertical only: both endpoints move by the same delta and
+    /// columns never move, because a horizontal re-anchor (`DCH`/`ICH`) is
+    /// inherently ambiguous. Ambiguity anywhere — two equally near matches —
+    /// retires rather than guesses.
+    ///
+    /// The grace period is what makes a repaint delivered across two PTY reads
+    /// safe: the half-drawn intermediate state marks the selection stale
+    /// (invisible) for one pass instead of destroying it.
+    pub fn reconcile_selection(&mut self) {
+        const NO_MATCH: Option<i32> = None;
+        let Some(sel) = self.selection.as_ref() else {
+            return;
+        };
+        // Unstamped (set by code that predates the fingerprint, or by an
+        // in-crate test): leave it alone rather than retire something we have
+        // no identity for.
+        if sel.fingerprint.is_empty() {
+            return;
+        }
+        let fingerprint = sel.fingerprint.clone();
+        if self.selection_text_at_shift(0).as_deref() == Some(fingerprint.as_str()) {
+            if let Some(sel) = self.selection.as_mut() {
+                sel.unmatched_passes = 0;
+            }
+            return;
+        }
+        // Search nearest-first so a frame that shifted by one row is found
+        // before a coincidental match further away.
+        let reach = self.grid.visible_rows as i32;
+        let mut found = NO_MATCH;
+        for distance in 1..=reach {
+            let up = self.selection_text_at_shift(-distance).as_deref()
+                == Some(fingerprint.as_str());
+            let down = self.selection_text_at_shift(distance).as_deref()
+                == Some(fingerprint.as_str());
+            match (up, down) {
+                (true, false) => {
+                    found = Some(-distance);
+                    break;
+                }
+                (false, true) => {
+                    found = Some(distance);
+                    break;
+                }
+                // Equally near in both directions — no honest answer.
+                (true, true) => break,
+                (false, false) => {}
+            }
+        }
+        let Some(sel) = self.selection.as_mut() else {
+            return;
+        };
+        match found {
+            Some(delta) => {
+                sel.anchor.point.line.0 += delta;
+                sel.active.point.line.0 += delta;
+                sel.unmatched_passes = 0;
+            }
+            None => {
+                sel.unmatched_passes = sel.unmatched_passes.saturating_add(1);
+                if sel.unmatched_passes >= Self::SELECTION_GRACE_PASSES {
+                    self.selection = None;
+                }
+            }
+        }
+    }
+
+    /// Reconcile passes a selection may go unfindable before it is retired.
+    /// Two, so a repaint split across two PTY reads survives.
+    const SELECTION_GRACE_PASSES: u8 = 2;
 
     /// Word under `point`, clipped to its own row. Empty rows and
     /// non-word cells yield the single cell, matching the "double-click
@@ -1673,6 +1826,13 @@ impl Handler for Term {
         // Frame boundary marker. Renderer hookup lives in Crane's
         // pane_view, not here — `Term` just exposes the grid +
         // scrollback for the painter to read.
+        //
+        // It is also the one place a selection can be checked against the text
+        // it was made on: the Processor calls this once per parse batch and
+        // once per `?2026` replay, so a TUI's own erase-then-repaint is never
+        // observed half-finished. Doing this per escape sequence instead would
+        // retire a selection on every frame's erase.
+        self.reconcile_selection();
     }
 
     fn osc_notification(&mut self, body: &str, urgent: bool) {
@@ -2968,6 +3128,137 @@ mod tests {
             t.selection_to_string().as_deref(),
             Some("MARKER"),
             "selection must ride along when rows really are appended to scrollback"
+        );
+    }
+
+    /// Selection fixture that mirrors a real mouse gesture: set the range AND
+    /// stamp it, the way the view does via `Term::restamp_selection`.
+    fn select_row(t: &mut Term, line: i32, from: usize, to: usize) {
+        let mut sel = Selection::new(
+            SelectionType::Simple,
+            Point::new(Line(line), Column(from)),
+            Side::Left,
+        );
+        sel.update(Point::new(Line(line), Column(to)), Side::Right);
+        t.selection = Some(sel);
+        t.restamp_selection();
+    }
+
+    /// THE Ink-repaint bug. A TUI that redraws its whole frame one row higher
+    /// by absolute cursor addressing never scrolls, so none of the scroll-path
+    /// selection maintenance runs: the anchors stay put and the text slides
+    /// underneath them. That is the user-visible "the selected area moves with
+    /// scroll" in a Claude Code pane, and it is invisible in a plain shell,
+    /// which scrolls instead of repainting.
+    #[test]
+    fn an_ink_frame_shift_keeps_the_selection_on_its_text() {
+        let mut t = Term::new(6, 20);
+        let mut p = crate::Processor::new();
+        p.parse_bytes(
+            &mut t,
+            b"\x1b[2J\x1b[1;1HROW-A\x1b[2;1HROW-B\x1b[3;1HROW-C\x1b[4;1HROW-D",
+        );
+        select_row(&mut t, 2, 0, 4);
+        assert_eq!(t.selection_to_string().as_deref(), Some("ROW-C"), "fixture");
+
+        // The frame re-renders one row higher — pure cursor addressing.
+        p.parse_bytes(
+            &mut t,
+            b"\x1b[1;1H\x1b[2KROW-B\x1b[2;1H\x1b[2KROW-C\x1b[3;1H\x1b[2KROW-D\x1b[4;1H\x1b[2KROW-E",
+        );
+
+        assert_eq!(
+            t.selection_to_string().as_deref(),
+            Some("ROW-C"),
+            "the selection must follow its text when a frame repaints one row up"
+        );
+    }
+
+    /// The guard against the re-anchor over-firing: a TUI repainting the SAME
+    /// content (an idle spinner frame) must leave a live selection untouched.
+    #[test]
+    fn an_identical_repaint_never_disturbs_the_selection() {
+        let mut t = Term::new(6, 20);
+        let mut p = crate::Processor::new();
+        p.parse_bytes(&mut t, b"\x1b[2J\x1b[3;1HTARGETXX");
+        select_row(&mut t, 2, 0, 7);
+        assert_eq!(t.selection_to_string().as_deref(), Some("TARGETXX"), "fixture");
+
+        for _ in 0..20 {
+            p.parse_bytes(&mut t, b"\x1b[?2026h\x1b[3;1H\x1b[2KTARGETXX\x1b[?2026l");
+        }
+
+        assert_eq!(
+            t.selection_to_string().as_deref(),
+            Some("TARGETXX"),
+            "an identical repaint must leave the selection exactly where it was"
+        );
+    }
+
+    /// When the selected text is genuinely REPLACED rather than moved, there is
+    /// nothing honest to anchor to, so the selection retires instead of
+    /// silently covering the replacement.
+    #[test]
+    fn an_in_place_replacement_retires_the_selection() {
+        let mut t = Term::new(6, 20);
+        let mut p = crate::Processor::new();
+        p.parse_bytes(&mut t, b"\x1b[2J\x1b[3;1HTARGETXX");
+        select_row(&mut t, 2, 0, 7);
+
+        // Two batches: one to go stale, one to exhaust the grace period.
+        p.parse_bytes(&mut t, b"\x1b[3;1HREPLACED");
+        p.parse_bytes(&mut t, b"");
+
+        assert!(
+            t.selection_range().is_none(),
+            "a replaced selection must not smear onto the new text"
+        );
+    }
+
+    /// `CSI M` (delete lines) shifts everything below it UP with no scroll
+    /// event anywhere — the selection must ride along.
+    #[test]
+    fn deleting_lines_above_keeps_the_selection_on_its_text() {
+        let mut t = Term::new(6, 20);
+        let mut p = crate::Processor::new();
+        p.parse_bytes(&mut t, b"A0\r\nA1\r\nA2\r\nA3");
+        select_row(&mut t, 2, 0, 1);
+        assert_eq!(t.selection_to_string().as_deref(), Some("A2"), "fixture");
+
+        p.parse_bytes(&mut t, b"\x1b[1;1H\x1b[1M");
+
+        assert_eq!(t.selection_to_string().as_deref(), Some("A2"));
+    }
+
+    /// `CSI L` (insert blank lines) is the same story downward.
+    #[test]
+    fn inserting_lines_above_keeps_the_selection_on_its_text() {
+        let mut t = Term::new(6, 20);
+        let mut p = crate::Processor::new();
+        p.parse_bytes(&mut t, b"A0\r\nA1\r\nA2\r\nA3");
+        select_row(&mut t, 2, 0, 1);
+
+        p.parse_bytes(&mut t, b"\x1b[1;1H\x1b[1L");
+
+        assert_eq!(t.selection_to_string().as_deref(), Some("A2"));
+    }
+
+    /// A clear-screen leaves the anchors addressing blank cells. Left alone the
+    /// selection stays "live": a highlight painted over nothing, and Cmd+C
+    /// copying nothing.
+    #[test]
+    fn clearing_the_screen_retires_the_selection() {
+        let mut t = Term::new(6, 20);
+        let mut p = crate::Processor::new();
+        p.parse_bytes(&mut t, b"AAAA\r\nBBBB\r\n");
+        select_row(&mut t, 0, 0, 3);
+
+        p.parse_bytes(&mut t, b"\x1b[2J");
+        p.parse_bytes(&mut t, b"");
+
+        assert!(
+            t.selection_range().is_none(),
+            "a cleared screen must not leave a highlight over blank cells"
         );
     }
 

@@ -36,6 +36,20 @@ pub struct Selection {
     pub kind: SelectionType,
     pub anchor: SelectionAnchor,
     pub active: SelectionAnchor,
+    /// The text this selection covered the last time the USER touched it
+    /// (mouse down / drag / Select All). The anchors are only an ADDRESS for
+    /// that text: a TUI repainting in place changes what lives at an address
+    /// without any scroll to hook, so when the two disagree this wins and
+    /// `Term::reconcile_selection` re-anchors or retires the selection.
+    ///
+    /// Empty means unstamped — reconcile then leaves the selection alone, so
+    /// any code path that sets a selection without stamping keeps the old
+    /// address-only behaviour instead of misbehaving.
+    pub fingerprint: String,
+    /// Consecutive reconcile passes that failed to find `fingerprint`. Non-zero
+    /// means STALE: painted as nothing and copied as nothing, but not yet dead,
+    /// so a repaint split across two PTY reads cannot kill a live selection.
+    pub unmatched_passes: u8,
 }
 
 impl Selection {
@@ -45,6 +59,8 @@ impl Selection {
             kind,
             anchor: a,
             active: a,
+            fingerprint: String::new(),
+            unmatched_passes: 0,
         }
     }
 
