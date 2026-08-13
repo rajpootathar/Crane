@@ -46,10 +46,15 @@ pub struct Selection {
     /// any code path that sets a selection without stamping keeps the old
     /// address-only behaviour instead of misbehaving.
     pub fingerprint: String,
-    /// Consecutive reconcile passes that failed to find `fingerprint`. Non-zero
-    /// means STALE: painted as nothing and copied as nothing, but not yet dead,
-    /// so a repaint split across two PTY reads cannot kill a live selection.
-    pub unmatched_passes: u8,
+    /// When the fingerprint FIRST went missing, or `None` while it is found.
+    ///
+    /// Retirement is timed, not counted. A TUI repaint arrives across however
+    /// many PTY reads the kernel felt like splitting it into, and every read is
+    /// a reconcile pass with the text mid-erase — counting passes retires a
+    /// perfectly live selection during an ordinary redraw. Absence measured in
+    /// TIME separates the two: a repaint gap lasts microseconds, genuinely
+    /// replaced text stays gone.
+    pub unmatched_since: Option<std::time::Instant>,
 }
 
 impl Selection {
@@ -60,7 +65,7 @@ impl Selection {
             anchor: a,
             active: a,
             fingerprint: String::new(),
-            unmatched_passes: 0,
+            unmatched_since: None,
         }
     }
 

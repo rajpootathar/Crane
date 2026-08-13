@@ -35,6 +35,8 @@ pub struct Term {
     /// scroll routing does not branch on this; the cursor-position
     /// check in [`Term::linefeed`] is what gates scrollback writes.
     pub in_sync_frame: bool,
+    /// See [`Self::DEFAULT_SELECTION_GRACE`].
+    pub selection_grace: std::time::Duration,
     /// Evictions buffered during the current sync frame, in order, each with
     /// the verdict the provenance clauses reached eagerly.
     ///
@@ -170,6 +172,7 @@ impl Term {
             scrollback: Scrollback::default(),
             mode: TermMode::default(),
             in_sync_frame: false,
+            selection_grace: Self::DEFAULT_SELECTION_GRACE,
             sync_pending: Vec::new(),
             sync_producing: false,
             current_sync_gen: 1,
@@ -558,12 +561,11 @@ impl Term {
     /// command yield identical text.
     pub fn selection_range(&self) -> Option<SelectionRange> {
         let sel = self.selection.as_ref()?;
-        // STALE: the last reconcile pass could not find this selection's text.
-        // Paint nothing and copy nothing while it waits out its grace period —
-        // a highlight over text the user never picked is worse than none.
-        if sel.unmatched_passes > 0 {
-            return None;
-        }
+        // A selection whose text is momentarily missing (mid-repaint) keeps
+        // painting where it last was: blanking it for the length of the grace
+        // period is exactly the "selection disappears while the TUI renders"
+        // flicker this whole mechanism exists to prevent. It stops being drawn
+        // when it is retired, not before.
         self.range_of(sel)
     }
 
@@ -643,7 +645,7 @@ impl Term {
         };
         if let Some(sel) = self.selection.as_mut() {
             sel.fingerprint = text;
-            sel.unmatched_passes = 0;
+            sel.unmatched_since = None;
         }
     }
 
@@ -672,6 +674,7 @@ impl Term {
     /// (invisible) for one pass instead of destroying it.
     pub fn reconcile_selection(&mut self) {
         const NO_MATCH: Option<i32> = None;
+        let grace = self.selection_grace;
         let Some(sel) = self.selection.as_ref() else {
             return;
         };
@@ -684,7 +687,7 @@ impl Term {
         let fingerprint = sel.fingerprint.clone();
         if self.selection_text_at_shift(0).as_deref() == Some(fingerprint.as_str()) {
             if let Some(sel) = self.selection.as_mut() {
-                sel.unmatched_passes = 0;
+                sel.unmatched_since = None;
             }
             return;
         }
@@ -718,20 +721,25 @@ impl Term {
             Some(delta) => {
                 sel.anchor.point.line.0 += delta;
                 sel.active.point.line.0 += delta;
-                sel.unmatched_passes = 0;
+                sel.unmatched_since = None;
             }
             None => {
-                sel.unmatched_passes = sel.unmatched_passes.saturating_add(1);
-                if sel.unmatched_passes >= Self::SELECTION_GRACE_PASSES {
+                let now = std::time::Instant::now();
+                let since = *sel.unmatched_since.get_or_insert(now);
+                if now.duration_since(since) >= grace {
                     self.selection = None;
                 }
             }
         }
     }
 
-    /// Reconcile passes a selection may go unfindable before it is retired.
-    /// Two, so a repaint split across two PTY reads survives.
-    const SELECTION_GRACE_PASSES: u8 = 2;
+    /// How long a selection's text may stay unfindable before it is retired.
+    /// Long enough that no repaint, however many PTY reads it is split across,
+    /// can retire a live selection; short enough that a genuinely replaced one
+    /// does not linger over text the user never picked. Public so tests can
+    /// collapse it to zero.
+    pub const DEFAULT_SELECTION_GRACE: std::time::Duration =
+        std::time::Duration::from_millis(750);
 
     /// Word under `point`, clipped to its own row. Empty rows and
     /// non-word cells yield the single cell, matching the "double-click
@@ -3287,6 +3295,8 @@ mod tests {
     #[test]
     fn an_in_place_replacement_retires_the_selection() {
         let mut t = Term::new(6, 20);
+        // Retirement is timed; collapse the grace so the test does not sleep.
+        t.selection_grace = std::time::Duration::ZERO;
         let mut p = crate::Processor::new();
         p.parse_bytes(&mut t, b"\x1b[2J\x1b[3;1HTARGETXX");
         select_row(&mut t, 2, 0, 7);
@@ -3335,6 +3345,7 @@ mod tests {
     #[test]
     fn clearing_the_screen_retires_the_selection() {
         let mut t = Term::new(6, 20);
+        t.selection_grace = std::time::Duration::ZERO;
         let mut p = crate::Processor::new();
         p.parse_bytes(&mut t, b"AAAA\r\nBBBB\r\n");
         select_row(&mut t, 0, 0, 3);
@@ -3345,6 +3356,37 @@ mod tests {
         assert!(
             t.selection_range().is_none(),
             "a cleared screen must not leave a highlight over blank cells"
+        );
+    }
+
+    /// THE regression this grace exists for. A TUI repaint is delivered across
+    /// however many PTY reads the kernel chose, and mid-repaint the selected
+    /// row is erased — so every read is a reconcile pass that cannot find the
+    /// text. Retiring on a COUNT of such passes destroys a live selection
+    /// during an ordinary redraw, which is what made a selection in a Claude
+    /// Code pane vanish the moment anything rendered (scrolling included: the
+    /// wheel becomes arrow keys, which make the app repaint).
+    #[test]
+    fn a_repaint_split_across_pty_reads_never_kills_the_selection() {
+        let mut t = Term::new(6, 20);
+        let mut p = crate::Processor::new();
+        p.parse_bytes(&mut t, b"\x1b[2J\x1b[3;1HROW-C");
+        select_row(&mut t, 2, 0, 4);
+        assert_eq!(t.selection_to_string().as_deref(), Some("ROW-C"), "fixture");
+
+        // Read 1: the row is erased. Read 2: an unrelated byte. Read 3: redraw.
+        p.parse_bytes(&mut t, b"\x1b[3;1H\x1b[2K");
+        p.parse_bytes(&mut t, b"\x1b[?25l");
+        assert!(
+            t.selection.is_some(),
+            "a half-delivered repaint must not retire the selection"
+        );
+        p.parse_bytes(&mut t, b"\x1b[3;1HROW-C");
+
+        assert_eq!(
+            t.selection_to_string().as_deref(),
+            Some("ROW-C"),
+            "the selection must still be on its text once the repaint completes"
         );
     }
 
@@ -3672,5 +3714,6 @@ fn append_row_ansi(out: &mut String, row: &Row, prev: &mut CellStyle) {
         out.push(ch);
     }
 }
+
 
 
