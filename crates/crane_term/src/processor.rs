@@ -450,16 +450,10 @@ mod tests {
         );
     }
 
-    /// A frame that repaints its UI region AND appends new output: the appended
-    /// lines that scroll away must survive.
-    ///
-    /// KNOWN RESIDUAL: the rows that were OCCUPIED at frame start (here the old
-    /// UI region, erased then written over) are still classified as repaint, so
-    /// the first few appended lines that land in them are dropped — `msg 0..3`
-    /// below. Everything from the first row BORN by scrolling onward survives.
-    /// The loss is therefore bounded by the repainted region's height per frame,
-    /// not by the length of the output, which is what made the old rule lose
-    /// EVERYTHING. Closing that last gap needs cross-frame duplicate detection.
+    /// A frame that repaints its UI region AND appends new output keeps ALL of
+    /// the appended lines — including the first few, which land in rows that
+    /// were occupied at frame start and therefore look like repaint surface
+    /// until the frame proves otherwise by out-producing the screen.
     #[test]
     fn a_frame_that_repaints_and_then_appends_keeps_the_appended_tail() {
         let mut term = Term::new(5, 20);
@@ -473,7 +467,7 @@ mod tests {
         proc_.parse_bytes(&mut term, b"\x1b[?2026l");
 
         let sb = scrollback_text(&term);
-        for i in 4..16 {
+        for i in 0..16 {
             let want = format!("msg {i}");
             assert!(
                 sb.contains(&want),
@@ -481,8 +475,71 @@ mod tests {
             );
         }
         assert!(
-            !sb.iter().any(|r| r == "UI"),
+            !sb.iter().any(|r| r == "u0"),
             "the repainted UI row must NOT reach scrollback, got {sb:?}"
         );
+    }
+
+    /// A frame that ERASES the viewport and then emits MORE than a screenful
+    /// is producing output, not repainting: no terminal can repaint more rows
+    /// than it has. Everything it scrolled away belongs in history, byte for
+    /// byte with the same bytes sent outside a sync frame.
+    ///
+    /// This is the shape an Ink TUI makes when it prints a long message: erase
+    /// the frame region, then write a transcript taller than the window. The
+    /// provenance clauses alone call the first screenful "repaint surface" —
+    /// those rows WERE occupied at frame start — so the frame's own row count
+    /// is what settles it, and that is only knowable once the frame is done.
+    #[test]
+    fn a_frame_that_out_produces_the_screen_keeps_every_scrolled_line() {
+        let run = |sync: bool| {
+            let mut term = Term::new(10, 20);
+            let mut proc_ = Processor::new();
+            for i in 0..10 {
+                proc_.parse_bytes(&mut term, format!("P{i}\r\n").as_bytes());
+            }
+            if sync {
+                proc_.parse_bytes(&mut term, b"\x1b[?2026h");
+            }
+            proc_.parse_bytes(&mut term, b"\x1b[1;1H\x1b[J");
+            for i in 0..20 {
+                proc_.parse_bytes(&mut term, format!("N{i}\r\n").as_bytes());
+            }
+            if sync {
+                proc_.parse_bytes(&mut term, b"\x1b[?2026l");
+            }
+            scrollback_text(&term)
+        };
+        let control = run(false);
+        let synced = run(true);
+        assert_eq!(
+            synced, control,
+            "a sync-framed producer must scroll back exactly like the unframed one"
+        );
+        assert!(
+            synced.contains(&"N0".to_string()),
+            "the first produced line must survive, got {synced:?}"
+        );
+    }
+
+    /// Ordering guard for the deferred commit: rows that pre-date the frame and
+    /// scroll off inside it must still land in scrollback BEFORE the rows the
+    /// frame itself produced.
+    #[test]
+    fn deferred_commit_preserves_eviction_order() {
+        let mut term = Term::new(4, 20);
+        let mut proc_ = Processor::new();
+        proc_.parse_bytes(&mut term, b"OLD0\r\nOLD1\r\nOLD2\r\nOLD3\r\n");
+
+        proc_.parse_bytes(&mut term, b"\x1b[?2026h");
+        for i in 0..10 {
+            proc_.parse_bytes(&mut term, format!("NEW{i}\r\n").as_bytes());
+        }
+        proc_.parse_bytes(&mut term, b"\x1b[?2026l");
+
+        let sb = scrollback_text(&term);
+        let pos = |needle: &str| sb.iter().position(|r| r == needle);
+        assert!(pos("OLD0") < pos("NEW0"), "history must stay in order, got {sb:?}");
+        assert!(pos("NEW0") < pos("NEW5"), "produced rows must stay in order, got {sb:?}");
     }
 }

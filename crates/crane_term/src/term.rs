@@ -35,6 +35,21 @@ pub struct Term {
     /// scroll routing does not branch on this; the cursor-position
     /// check in [`Term::linefeed`] is what gates scrollback writes.
     pub in_sync_frame: bool,
+    /// Evictions buffered during the current sync frame, in order, each with
+    /// the verdict the provenance clauses reached eagerly.
+    ///
+    /// Whether a frame is REPAINTING or PRODUCING is not knowable at the moment
+    /// it scrolls: a repaint that fills the screen and a message longer than
+    /// the screen look identical until one of them keeps going. No terminal can
+    /// repaint more rows than it has, so a frame that scrolls more than one
+    /// screenful has proven it is producing — at which point everything it
+    /// scrolled away is history. Buffering the ambiguous window (never more
+    /// than one screenful of rows) is what lets that verdict arrive late while
+    /// keeping scrollback in eviction order.
+    sync_pending: Vec<(Row, bool)>,
+    /// Set once the current frame has out-produced the screen; its remaining
+    /// evictions commit eagerly.
+    sync_producing: bool,
     /// Monotonic counter incremented every time the processor enters
     /// a sync frame (`set_sync_frame(true)`). Every row write tags
     /// the row with this value via [`Row::touched_at`]; the eviction
@@ -155,6 +170,8 @@ impl Term {
             scrollback: Scrollback::default(),
             mode: TermMode::default(),
             in_sync_frame: false,
+            sync_pending: Vec::new(),
+            sync_producing: false,
             current_sync_gen: 1,
             dirty_epoch: 0,
             saved_cursor: None,
@@ -967,6 +984,52 @@ impl Term {
         }
     }
 
+    /// Commit the frame's buffered evictions to scrollback, in eviction order.
+    ///
+    /// `everything` is the frame's verdict: `true` once it out-produced the
+    /// screen (all of it is history), `false` when it turned out to be a
+    /// repaint (only the rows the provenance clauses already vouched for).
+    ///
+    /// Scrollback grows here rather than at eviction time, so any selection
+    /// anchored in scrollback is slid by exactly the number of rows committed —
+    /// the same bookkeeping `shift_selection_up_one` does per row, batched.
+    fn commit_sync_evictions(&mut self, everything: bool) {
+        if self.sync_pending.is_empty() {
+            return;
+        }
+        let pending = std::mem::take(&mut self.sync_pending);
+        let mut committed = 0usize;
+        for (row, vouched) in pending {
+            if everything || vouched {
+                self.scrollback.push(row);
+                committed += 1;
+            }
+        }
+        if committed > 0 {
+            self.slide_selection_into_scrollback(committed);
+        }
+    }
+
+    /// Scrollback just grew by `rows` at its recent end, so every scrollback
+    /// point is now that many rows further from the back. Grid points already
+    /// moved when the rows were evicted.
+    fn slide_selection_into_scrollback(&mut self, rows: usize) {
+        let oldest = -(self.scrollback.len() as i32);
+        let Some(sel) = self.selection.as_mut() else {
+            return;
+        };
+        let delta = rows as i32;
+        for end in [&mut sel.anchor, &mut sel.active] {
+            if end.point.line.0 < 0 {
+                end.point.line.0 -= delta;
+            }
+        }
+        let newest = sel.anchor.point.line.0.max(sel.active.point.line.0);
+        if newest < oldest {
+            self.selection = None;
+        }
+    }
+
     fn scroll_up_one(&mut self) {
         let region = self.grid.scroll_region.clone();
         if region.is_empty() {
@@ -998,7 +1061,18 @@ impl Term {
                 || evicted.written_in_gen != self.current_sync_gen
                 || evicted.born_in_gen == self.current_sync_gen
                 || !evicted.pre_frame_occupied;
-            if preserve {
+            if self.in_sync_frame && !self.sync_producing {
+                // Ambiguous window: hold the row (and the eager verdict) until
+                // the frame reveals whether it is repainting or producing. See
+                // `sync_pending`.
+                self.sync_pending.push((evicted, preserve));
+                if self.sync_pending.len() > self.grid.visible_rows {
+                    // More rows scrolled than the screen HAS: this frame is
+                    // producing, so everything it displaced is history.
+                    self.commit_sync_evictions(true);
+                    self.sync_producing = true;
+                }
+            } else if preserve {
                 self.scrollback.push(evicted);
                 evicted_to_scrollback = true;
             }
@@ -1783,6 +1857,18 @@ impl Handler for Term {
             // that pre-date it. `scroll_up_one` reads this in the
             // eviction-vs-scrollback decision.
             self.current_sync_gen = self.current_sync_gen.wrapping_add(1);
+            // Defensive: a previous frame that never saw its closing edge
+            // (unbalanced markers) must not leak its rows into this one.
+            self.commit_sync_evictions(false);
+            self.sync_producing = false;
+        }
+        if !active {
+            // Closing edge — the frame is over, so its verdict is in. It never
+            // out-produced the screen (that path commits eagerly and sets
+            // `sync_producing`), so it was a repaint: commit only the rows the
+            // provenance clauses vouched for.
+            self.commit_sync_evictions(false);
+            self.sync_producing = false;
         }
         self.in_sync_frame = active;
     }
@@ -3586,4 +3672,5 @@ fn append_row_ansi(out: &mut String, row: &Row, prev: &mut CellStyle) {
         out.push(ch);
     }
 }
+
 
