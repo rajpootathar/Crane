@@ -957,8 +957,10 @@ impl Term {
         if evicted_to_scrollback {
             // Both spaces moved by one — a uniform shift keeps every point on
             // its text. Oldest line still backed by real text is the far end of
-            // scrollback (which the push may itself have trimmed at capacity).
-            let oldest = -(self.scrollback.len() as i32);
+            // scrollback (which the push may itself have trimmed at capacity),
+            // plus any rows still held in the sync-frame buffer: those are
+            // scrollback-bound and already counted in the shift above.
+            let oldest = -((self.scrollback.len() + self.sync_pending.len()) as i32);
             let Some(sel) = self.selection.as_mut() else {
                 return;
             };
@@ -998,14 +1000,19 @@ impl Term {
     /// screen (all of it is history), `false` when it turned out to be a
     /// repaint (only the rows the provenance clauses already vouched for).
     ///
-    /// Scrollback grows here rather than at eviction time, so any selection
-    /// anchored in scrollback is slid by exactly the number of rows committed —
-    /// the same bookkeeping `shift_selection_up_one` does per row, batched.
+    /// Selection bookkeeping happened at eviction time, which counts a buffered
+    /// row as scrollback-bound (see `scroll_up_one`). For a producing frame
+    /// that assumption is exactly right. For a repaint, the rows that are
+    /// dropped here never joined scrollback after all, so every scrollback
+    /// point is walked back by that many rows — and a point that walks back
+    /// INTO the grid was addressing one of the dropped rows, whose text is
+    /// gone, so the selection retires rather than drift.
     fn commit_sync_evictions(&mut self, everything: bool) {
         if self.sync_pending.is_empty() {
             return;
         }
         let pending = std::mem::take(&mut self.sync_pending);
+        let total = pending.len();
         let mut committed = 0usize;
         for (row, vouched) in pending {
             if everything || vouched {
@@ -1013,27 +1020,30 @@ impl Term {
                 committed += 1;
             }
         }
-        if committed > 0 {
-            self.slide_selection_into_scrollback(committed);
-        }
+        self.walk_selection_back(total - committed);
     }
 
-    /// Scrollback just grew by `rows` at its recent end, so every scrollback
-    /// point is now that many rows further from the back. Grid points already
-    /// moved when the rows were evicted.
-    fn slide_selection_into_scrollback(&mut self, rows: usize) {
-        let oldest = -(self.scrollback.len() as i32);
+    /// Undo the eviction-time assumption for `dropped` buffered rows that did
+    /// not make it into scrollback. Peer of the uniform shift in
+    /// `shift_selection_up_one`.
+    fn walk_selection_back(&mut self, dropped: usize) {
+        if dropped == 0 {
+            return;
+        }
         let Some(sel) = self.selection.as_mut() else {
             return;
         };
-        let delta = rows as i32;
+        let delta = dropped as i32;
+        let mut addressed_a_dropped_row = false;
         for end in [&mut sel.anchor, &mut sel.active] {
             if end.point.line.0 < 0 {
-                end.point.line.0 -= delta;
+                end.point.line.0 += delta;
+                if end.point.line.0 >= 0 {
+                    addressed_a_dropped_row = true;
+                }
             }
         }
-        let newest = sel.anchor.point.line.0.max(sel.active.point.line.0);
-        if newest < oldest {
+        if addressed_a_dropped_row {
             self.selection = None;
         }
     }
@@ -1074,6 +1084,16 @@ impl Term {
                 // the frame reveals whether it is repainting or producing. See
                 // `sync_pending`.
                 self.sync_pending.push((evicted, preserve));
+                // A buffered row is scrollback-bound as far as a live selection
+                // is concerned. Saying otherwise would take the "the row was
+                // DESTROYED" branch below, which kills any selection with an
+                // endpoint on the top row — the row that is about to become the
+                // newest scrollback line. If the frame turns out to be a
+                // repaint and some buffered rows are dropped, the selection is
+                // off by at most the buffer's size, which is bounded by one
+                // screenful — inside the reconcile pass's search reach, so it
+                // is corrected at the end of the batch.
+                evicted_to_scrollback = true;
                 if self.sync_pending.len() > self.grid.visible_rows {
                     // More rows scrolled than the screen HAS: this frame is
                     // producing, so everything it displaced is history.
@@ -3199,6 +3219,38 @@ mod tests {
         );
     }
 
+    /// A selection sitting on the TOP visible row must survive output scrolling
+    /// it into scrollback, and must do so identically whether or not that
+    /// output arrived inside a sync frame.
+    ///
+    /// Reported as "on scroll back it vanishes": a sync frame's evictions are
+    /// buffered until the frame's verdict is known, and reporting those as "the
+    /// row was destroyed" took the branch that retires any selection whose
+    /// endpoint stands on the evicted row — which the top row always does, just
+    /// as the user's selection reaches it.
+    #[test]
+    fn a_selection_on_the_top_row_survives_sync_framed_output() {
+        let run = |sync: bool| {
+            let mut t = Term::new(5, 20);
+            let mut p = crate::Processor::new();
+            p.parse_bytes(&mut t, b"MARKER\r\nb\r\nc\r\nd\r\ne");
+            select_row(&mut t, 0, 0, 5);
+            assert_eq!(t.selection_to_string().as_deref(), Some("MARKER"), "fixture");
+            if sync {
+                p.parse_bytes(&mut t, b"\x1b[?2026hf\r\n\x1b[?2026l");
+            } else {
+                p.parse_bytes(&mut t, b"f\r\n");
+            }
+            t.selection_to_string()
+        };
+        assert_eq!(run(false).as_deref(), Some("MARKER"), "baseline: unframed output");
+        assert_eq!(
+            run(true).as_deref(),
+            Some("MARKER"),
+            "a sync frame must not retire a selection scrolling off the top row"
+        );
+    }
+
     /// Peer of the case above for the eviction that DOES reach scrollback: both
     /// spaces move by exactly one, so the uniform shift is what keeps the
     /// selection on its text.
@@ -3714,6 +3766,8 @@ fn append_row_ansi(out: &mut String, row: &Row, prev: &mut CellStyle) {
         out.push(ch);
     }
 }
+
+
 
 
 
