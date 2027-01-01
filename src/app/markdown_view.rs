@@ -16,8 +16,8 @@ use pulldown_cmark::{Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 use warpui::color::ColorU;
 use warpui::elements::{
-    Border, ConstrainedBox, Container, DispatchEventResult, Element, EventHandler, Expanded, Flex,
-    FormattedTextElement, ParentElement, Rect, Stack, Text,
+    Border, ClippedScrollStateHandle, ClippedScrollable, ConstrainedBox, Container, Element, Expanded, Fill, Flex,
+    FormattedTextElement, ParentElement, Rect, ScrollbarWidth, Stack, Text,
 };
 use warpui::fonts::FamilyId;
 use warpui::{AppContext, Entity, SingletonEntity as _, TypedActionView, View, ViewContext};
@@ -28,11 +28,6 @@ use crate::app::theme;
 const BASE: f32 = 14.0;
 /// Line height ratio for wrapped prose (a touch of leading for readability).
 const LINE_H: f32 = 1.35;
-/// How many blocks to build per frame from the scroll offset. A render cap (NOT
-/// a storage cap — the full parsed model is kept) so a huge doc can't blow up the
-/// element tree. Mirrors `FileView::RENDER_LINES`.
-const RENDER_BLOCKS: usize = 400;
-
 // ── Owned block model (parsed once, rendered each frame) ─────────────────────
 
 /// Inline emphasis for one text run. Each variant maps to its own
@@ -604,8 +599,7 @@ pub struct WarpMarkdownView {
     title: String,
     /// Parsed document, or an error line when the file could not be read.
     blocks: Vec<Block>,
-    /// First visible block index (manual scroll window, like `FileView`).
-    scroll: usize,
+    scroll: ClippedScrollStateHandle,
     /// Source file, when this view was opened from one. `None` for
     /// `from_source` (in-memory) documents, which cannot be persisted.
     path: Option<PathBuf>,
@@ -632,7 +626,7 @@ impl WarpMarkdownView {
             mono,
             title,
             blocks,
-            scroll: 0,
+            scroll: ClippedScrollStateHandle::new(),
             path: Some(path),
         }
     }
@@ -653,7 +647,7 @@ impl WarpMarkdownView {
             mono,
             title,
             blocks: parse(&text),
-            scroll: 0,
+            scroll: ClippedScrollStateHandle::new(),
             path: None,
         }
     }
@@ -1015,24 +1009,9 @@ impl Entity for WarpMarkdownView {
     type Event = ();
 }
 
-#[derive(Debug, Clone)]
-pub enum MarkdownViewAction {
-    /// Scroll by N blocks (positive = down).
-    Scroll(i32),
-}
-
 impl TypedActionView for WarpMarkdownView {
-    type Action = MarkdownViewAction;
-    fn handle_action(&mut self, action: &Self::Action, ctx: &mut ViewContext<Self>) {
-        match action {
-            MarkdownViewAction::Scroll(delta) => {
-                let max = self.blocks.len().saturating_sub(1);
-                let next = self.scroll as i64 + *delta as i64;
-                self.scroll = next.clamp(0, max as i64) as usize;
-            }
-        }
-        ctx.notify();
-    }
+    type Action = ();
+    fn handle_action(&mut self, _action: &Self::Action, _ctx: &mut ViewContext<Self>) {}
 }
 
 impl View for WarpMarkdownView {
@@ -1041,35 +1020,25 @@ impl View for WarpMarkdownView {
     }
 
     fn render(&self, _ctx: &AppContext) -> Box<dyn Element> {
-        // Render a WINDOW of blocks from the scroll offset (manual scroll — same
-        // approach as FileView/terminal, avoids an unbounded element tree). The
-        // scroll unit is a block, not a pixel, so a wheel tick advances whole
-        // blocks; a pixel-smooth pass can replace this once a clipped scroll
-        // container lands.
         let mut body = Flex::column();
-        let start = self.scroll.min(self.blocks.len().saturating_sub(1));
-        for block in self.blocks.iter().skip(start).take(RENDER_BLOCKS) {
+        for block in &self.blocks {
             body = body.with_child(self.block_element(block));
         }
-        // Left/right gutter around the text column.
         let padded = Container::new(body.finish())
             .with_horizontal_padding(16.0)
             .with_vertical_padding(10.0)
             .finish();
-
-        let scroll_body = EventHandler::new(Expanded::new(1.0, padded).finish())
-            .on_scroll_wheel(move |ctx, _app, delta, _mods| {
-                // Coarser divisor than FileView's line scroll — blocks are tall.
-                let blocks = (-delta.y() / 30.0).round() as i32;
-                if blocks != 0 {
-                    ctx.dispatch_typed_action(MarkdownViewAction::Scroll(blocks));
-                }
-                DispatchEventResult::StopPropagation
-            })
-            .finish();
-
+        let scroll = ClippedScrollable::vertical(
+            self.scroll.clone(),
+            padded,
+            ScrollbarWidth::Auto,
+            Fill::Solid(theme::border()),
+            Fill::Solid(theme::text_muted()),
+            Fill::None,
+        )
+        .finish();
         let content = Flex::column()
-            .with_child(Expanded::new(1.0, scroll_body).finish())
+            .with_child(Expanded::new(1.0, scroll).finish())
             .finish();
         self.panel(content)
     }
