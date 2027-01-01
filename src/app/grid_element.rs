@@ -784,13 +784,9 @@ impl Element for GridElement {
         }
 
         // Mouse-reporting panes (Claude / vim-mouse / lazygit / ranger / tmux).
-        // Policy: no modifier = LOCAL (a plain click focuses / positions, a plain
-        // drag selects text), SHIFT = "send this gesture to the app". A stray
-        // plain click therefore can never select a Claude option (or approve a
-        // permission prompt) by accident, and click now mirrors how drag already
-        // behaved: plain → local, Shift → app. The app's own clickable UI
-        // (lazygit / k9s buttons, tmux, vim-visual-by-mouse) is reached with
-        // Shift+click / Shift+drag.
+        // Policy: a plain drag selects text locally; a plain click that never
+        // drags is forwarded to the app on release (close buttons, lazygit /
+        // k9s buttons). Shift+press forwards the whole gesture to the app.
         //
         // A Shift+press forwards an SGR press immediately and is paired with its
         // release via `mouse_report_pressed` — a pane forwards a release only for
@@ -878,7 +874,13 @@ impl Element for GridElement {
                     // detected line/col.
                     if !self.url_did_drag.get() {
                         let pressed = self.link_pressed.borrow().clone();
-                        if let Some(target) = pressed {
+                        if pressed.is_none() {
+                            if let Some(report) = self.mouse_report_cb.as_ref() {
+                                let (row, col, _) = pos_to_cell(position);
+                                report(true, col + 1, row + 1);
+                                report(false, col + 1, row + 1);
+                            }
+                        } else if let Some(target) = pressed {
                             let (row, col, _) = pos_to_cell(position);
                             if link_hit_at(row, col).is_some_and(|sp| sp.target == target) {
                                 match target {
