@@ -583,6 +583,7 @@ impl Term {
                     start,
                     end,
                     is_block: false,
+                    clip: sel.clip,
                 })
             }
             SelectionType::Lines => {
@@ -593,6 +594,7 @@ impl Term {
                     start: Point::new(Line(first), Column(0)),
                     end: Point::new(Line(last), Column(cols.saturating_sub(1))),
                     is_block: false,
+                    clip: sel.clip,
                 })
             }
         }
@@ -818,8 +820,10 @@ impl Term {
             // chose a rectangle and wants N independent lines, not
             // a merged logical line that drops the column-grid
             // structure.
-            let wraps_into_next =
-                !range.is_block && line < line_end && self.wraps_into_next(line);
+            let wraps_into_next = !range.is_block
+                && range.clip.is_none()
+                && line < line_end
+                && self.wraps_into_next(line);
             if !wraps_into_next {
                 // Margin-padding only — strip it. Wrapped rows keep
                 // their tail intact so a literal space at the wrap
@@ -2222,6 +2226,35 @@ mod tests {
         ));
         let copied = t.selection_to_string().expect("word selection has text");
         assert_eq!(copied, "hello_world");
+    }
+
+    #[test]
+    fn clipped_selection_copies_only_its_pane() {
+        let mut t = Term::new(3, 20);
+        let mut p = crate::Processor::new();
+        p.parse_bytes(&mut t, "left one │right one\r\n".as_bytes());
+        p.parse_bytes(&mut t, "left two │right two\r\n".as_bytes());
+        let mut sel = Selection::new(
+            SelectionType::Simple,
+            Point::new(Line(0), Column(5)),
+            Side::Left,
+        )
+        .with_clip(Some((0, 8)));
+        sel.update(Point::new(Line(1), Column(15)), Side::Right);
+        t.selection = Some(sel);
+        assert_eq!(t.selection_to_string().as_deref(), Some("one\nleft two"));
+    }
+
+    #[test]
+    fn clipped_lines_selection_stays_in_pane() {
+        let mut t = Term::new(3, 20);
+        let mut p = crate::Processor::new();
+        p.parse_bytes(&mut t, "left one │right one\r\n".as_bytes());
+        t.selection = Some(
+            Selection::new(SelectionType::Lines, Point::new(Line(0), Column(10)), Side::Left)
+                .with_clip(Some((10, 19))),
+        );
+        assert_eq!(t.selection_to_string().as_deref(), Some("right one"));
     }
 
     /// A `Semantic` drag expands BOTH ends: start snaps to the beginning of

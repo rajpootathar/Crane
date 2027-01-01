@@ -258,14 +258,45 @@ fn is_separator_column(term: &crane_term::Term, col: usize, rows: usize) -> bool
     hits * 5 >= rows * 3
 }
 
-/// True when the start cell sits between a vertical separator on its left and
-/// one on its right (i.e. inside a bordered TUI column). Ported verbatim from
-/// old `src/terminal/view.rs:289-294`.
-fn is_inside_vertical_separators(term: &crane_term::Term, start_col: usize, rows: usize) -> bool {
+/// True when `col` is a blank gutter between two content regions: empty on
+/// most rows, with text on both sides.
+fn is_gutter_column(term: &crane_term::Term, col: usize, rows: usize) -> bool {
+    if rows == 0 {
+        return false;
+    }
+    let cols = term.grid.columns;
+    let blank = |r: usize, c: usize| {
+        term.grid.cell_at(r, c).map(|x| x.ch).unwrap_or(' ').is_whitespace()
+    };
+    if (0..rows).filter(|&r| !blank(r, col)).count() * 100 > rows * 15 {
+        return false;
+    }
+    let left = (0..rows).filter(|&r| (0..col).any(|c| !blank(r, c))).count();
+    let right = (0..rows).filter(|&r| (col + 1..cols).any(|c| !blank(r, c))).count();
+    left * 4 >= rows && right * 4 >= rows
+}
+
+/// Column span of the TUI pane containing `start_col`: bounded by the nearest
+/// divider on each side, or the grid edge. `None` when no divider is found.
+/// Gutter detection is only attempted for mouse-reporting TUIs, where a blank
+/// column spanning the screen is a layout split rather than plain text.
+fn pane_column_bounds(
+    term: &crane_term::Term,
+    start_col: usize,
+    rows: usize,
+    tui: bool,
+) -> Option<(usize, usize)> {
     let total_cols = term.grid.columns;
-    let has_left = (0..start_col).any(|c| is_separator_column(term, c, rows));
-    let has_right = (start_col + 1..total_cols).any(|c| is_separator_column(term, c, rows));
-    has_left && has_right
+    let divider = |c: usize| is_separator_column(term, c, rows) || (tui && is_gutter_column(term, c, rows));
+    let left = (0..start_col).rev().find(|&c| divider(c));
+    let right = (start_col + 1..total_cols).find(|&c| divider(c));
+    if left.is_none() && right.is_none() {
+        return None;
+    }
+    Some((
+        left.map_or(0, |c| c + 1),
+        right.map_or(total_cols.saturating_sub(1), |c| c.saturating_sub(1)),
+    ))
 }
 
 /// How long after a click a following click still counts as consecutive.
@@ -841,16 +872,14 @@ impl View for TerminalView {
                             SelectionType::Lines
                         } else if count == 2 {
                             SelectionType::Semantic
-                        } else if is_inside_vertical_separators(&t, pt.column.0, grid_rows) {
-                            // Single click starting between two TUI vertical
-                            // separators (lazygit/k9s column divider): promote to
-                            // Block so dragging one column stays rectangular
-                            // (old `view.rs:886-895`).
-                            SelectionType::Block
                         } else {
                             SelectionType::Simple
                         };
-                        t.selection = Some(Selection::new(kind, pt, side));
+                        let tui = t.mode_contains(TermMode::MOUSE_REPORT_CLICK)
+                            || t.mode_contains(TermMode::MOUSE_DRAG)
+                            || t.mode_contains(TermMode::MOUSE_MOTION);
+                        let clip = pane_column_bounds(&t, pt.column.0, grid_rows, tui);
+                        t.selection = Some(Selection::new(kind, pt, side).with_clip(clip));
                         t.restamp_selection();
                         drop(t);
                         (sel_wake)();

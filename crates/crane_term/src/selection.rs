@@ -3,10 +3,9 @@
 //! Mirrors the surface alacritty's `selection` module exposes to
 //! `src/terminal/view.rs`: anchor + active end with a side hint,
 //! `update()` drag, `to_range()` materialization, point-in-range
-//! containment via `SelectionRange`. Block selection (column-
-//! constrained) is a separate kind so dragging through TUI sidebar
-//! dividers doesn't pull adjacent column text along with the
-//! intended selection.
+//! containment via `SelectionRange`. `clip` confines any kind to one
+//! pane of a side-by-side TUI so a drag never pulls in the adjacent
+//! column's text.
 
 use crate::index::{Point, Side};
 
@@ -55,6 +54,9 @@ pub struct Selection {
     /// TIME separates the two: a repaint gap lasts microseconds, genuinely
     /// replaced text stays gone.
     pub unmatched_since: Option<std::time::Instant>,
+    /// Inclusive column span the selection is confined to (one pane of a
+    /// side-by-side TUI). `None` = the full grid width.
+    pub clip: Option<(usize, usize)>,
 }
 
 impl Selection {
@@ -66,7 +68,13 @@ impl Selection {
             active: a,
             fingerprint: String::new(),
             unmatched_since: None,
+            clip: None,
         }
+    }
+
+    pub fn with_clip(mut self, clip: Option<(usize, usize)>) -> Self {
+        self.clip = clip;
+        self
     }
 
     /// Drag — move the active end to a new (point, side) pair.
@@ -129,6 +137,7 @@ impl Selection {
             start: start.point,
             end: end.point,
             is_block: matches!(self.kind, SelectionType::Block),
+            clip: self.clip,
         }
     }
 }
@@ -139,6 +148,7 @@ pub struct SelectionRange {
     pub start: Point,
     pub end: Point,
     pub is_block: bool,
+    pub clip: Option<(usize, usize)>,
 }
 
 impl SelectionRange {
@@ -150,6 +160,11 @@ impl SelectionRange {
     pub fn contains(&self, point: Point) -> bool {
         if point.line < self.start.line || point.line > self.end.line {
             return false;
+        }
+        if let Some((lo, hi)) = self.clip {
+            if point.column.0 < lo || point.column.0 > hi {
+                return false;
+            }
         }
         if self.is_block {
             let lo = self.start.column.0.min(self.end.column.0);
@@ -190,6 +205,7 @@ where
         start: Point::new(point.line, crate::index::Column(left)),
         end: Point::new(point.line, crate::index::Column(right)),
         is_block: false,
+        clip: None,
     }
 }
 
@@ -227,6 +243,7 @@ mod tests {
             start: pt(0, 5),
             end: pt(2, 3),
             is_block: false,
+            clip: None,
         };
         assert!(r.contains(pt(1, 0)));
         assert!(r.contains(pt(1, 100)));
@@ -242,10 +259,28 @@ mod tests {
             start: pt(0, 2),
             end: pt(3, 5),
             is_block: true,
+            clip: None,
         };
         assert!(r.contains(pt(1, 2)));
         assert!(r.contains(pt(1, 5)));
         assert!(!r.contains(pt(1, 1)));
         assert!(!r.contains(pt(1, 6)));
+    }
+
+    #[test]
+    fn clipped_flow_selection_stays_inside_its_pane() {
+        let mut sel = Selection::new(SelectionType::Simple, pt(0, 10), Side::Left)
+            .with_clip(Some((0, 40)));
+        sel.update(pt(2, 70), Side::Right);
+        let r = sel.to_range();
+        assert!(r.contains(pt(0, 10)));
+        assert!(r.contains(pt(0, 40)));
+        assert!(!r.contains(pt(0, 41)));
+        assert!(!r.contains(pt(0, 9)));
+        assert!(r.contains(pt(1, 0)));
+        assert!(r.contains(pt(1, 40)));
+        assert!(!r.contains(pt(1, 60)));
+        assert!(r.contains(pt(2, 40)));
+        assert!(!r.contains(pt(2, 70)));
     }
 }
