@@ -303,7 +303,6 @@ mod tests {
     // that no painted rect has a non-finite origin or size — this is the
     // harness that caught the infinite-height crash on this branch.
     fn build_image_scene(path: PathBuf) {
-        use std::collections::HashSet;
 
         use warpui::geometry::vector::vec2f;
         use warpui::platform::WindowStyle;
@@ -315,9 +314,8 @@ mod tests {
                 WarpImageView::new(ctx, path)
             });
             let mut presenter = Presenter::new(window_id);
-            let mut updated = HashSet::new();
-            updated.insert(app.root_view_id(window_id).unwrap());
-            let invalidation = WindowInvalidation { updated, ..Default::default() };
+            let mut invalidation = WindowInvalidation::default();
+            invalidation.updated.insert(app.root_view_id(window_id).unwrap());
             app.update(move |ctx| {
                 presenter.invalidate(invalidation, ctx);
                 // A concrete, finite window — the pane a Pane image view lives

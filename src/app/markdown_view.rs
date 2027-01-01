@@ -1669,7 +1669,6 @@ mod tests {
     // resolves to an infinite width/height aborts the test the same way it
     // aborted the app. Nothing else in the suite exercises layout at all.
     fn build_markdown_scene(src: &'static str) {
-        use std::collections::HashSet;
 
         use warpui::geometry::vector::vec2f;
         use warpui::platform::WindowStyle;
@@ -1681,9 +1680,8 @@ mod tests {
                 WarpMarkdownView::from_source(ctx, "test.md".to_string(), src.to_string())
             });
             let mut presenter = Presenter::new(window_id);
-            let mut updated = HashSet::new();
-            updated.insert(app.root_view_id(window_id).unwrap());
-            let invalidation = WindowInvalidation { updated, ..Default::default() };
+            let mut invalidation = WindowInvalidation::default();
+            invalidation.updated.insert(app.root_view_id(window_id).unwrap());
             app.update(move |ctx| {
                 presenter.invalidate(invalidation, ctx);
                 // A concrete, finite window — the pane a Markdown view lives in
@@ -1788,7 +1786,6 @@ mod tests {
         // on a real file — runs the full layout + paint pass without tripping
         // `Scene::validate_rect`, the same crash class the `_lays_out_finitely`
         // tests above guard for `from_source`.
-        use std::collections::HashSet;
 
         use warpui::geometry::vector::vec2f;
         use warpui::platform::WindowStyle;
@@ -1809,9 +1806,8 @@ mod tests {
                 WarpMarkdownView::new(ctx, file)
             });
             let mut presenter = Presenter::new(window_id);
-            let mut updated = HashSet::new();
-            updated.insert(app.root_view_id(window_id).unwrap());
-            let invalidation = WindowInvalidation { updated, ..Default::default() };
+            let mut invalidation = WindowInvalidation::default();
+            invalidation.updated.insert(app.root_view_id(window_id).unwrap());
             app.update(move |ctx| {
                 presenter.invalidate(invalidation, ctx);
                 let _ = presenter.build_scene(vec2f(900.0, 600.0), 1.0, None, ctx);

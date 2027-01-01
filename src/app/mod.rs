@@ -128,7 +128,7 @@ pub fn run() {
     let mut callbacks = platform::AppCallbacks::default();
     let shell_term = shell.clone();
     callbacks.on_should_terminate_app =
-        Some(Box::new(move |app: &mut AppContext| approve(&shell_term, app)));
+        Some(Box::new(move |_source, app: &mut AppContext| approve(&shell_term, app)));
     let shell_close = shell.clone();
     callbacks.on_should_close_window = Some(Box::new(
         move |_wid: WindowId, app: &mut AppContext| approve(&shell_close, app),

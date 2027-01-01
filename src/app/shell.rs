@@ -4692,7 +4692,7 @@ impl CraneShellView {
             ctx.dispatch_typed_action(CraneShellAction::CloseContextMenu);
             DispatchEventResult::StopPropagation
         })
-        .on_right_mouse_down(|ctx, _app, _pos| {
+        .on_right_mouse_down(|ctx, _app, _pos, _| {
             ctx.dispatch_typed_action(CraneShellAction::CloseContextMenu);
             DispatchEventResult::PropagateToParent
         })
@@ -4903,7 +4903,7 @@ impl CraneShellView {
         key: (usize, usize, usize),
     ) -> Box<dyn Element> {
         EventHandler::new(base)
-            .on_right_mouse_down(move |ctx, _, pos| {
+            .on_right_mouse_down(move |ctx, _, pos, _| {
                 ctx.dispatch_typed_action(CraneShellAction::ShowTabMenu {
                     key,
                     x: pos.x(),
@@ -9890,7 +9890,7 @@ impl CraneShellView {
                 // remove whole group). Left-click still toggles collapse.
                 let gp_menu = gp.clone();
                 let folder_row = EventHandler::new(folder_base)
-                    .on_right_mouse_down(move |ctx, _, pos| {
+                    .on_right_mouse_down(move |ctx, _, pos, _| {
                         ctx.dispatch_typed_action(CraneShellAction::ShowFolderMenu {
                             group: gp_menu.clone(),
                             x: pos.x(),
@@ -9967,7 +9967,7 @@ impl CraneShellView {
             // Wrap in a second EventHandler to capture right-click for the
             // context menu without interfering with the left-click toggle.
             let project_row = EventHandler::new(base_row)
-                .on_right_mouse_down(move |ctx, _, pos| {
+                .on_right_mouse_down(move |ctx, _, pos, _| {
                     ctx.dispatch_typed_action(CraneShellAction::ShowProjectMenu {
                         project_idx: pi,
                         x: pos.x(),
@@ -10152,7 +10152,7 @@ impl CraneShellView {
                 // Right-click opens the worktree/branch context menu (mirrors the
                 // project row) without disturbing the left-click toggle.
                 let wt_row = EventHandler::new(wt_base)
-                    .on_right_mouse_down(move |ctx, _, pos| {
+                    .on_right_mouse_down(move |ctx, _, pos, _| {
                         ctx.dispatch_typed_action(CraneShellAction::ShowWorktreeMenu {
                             pi,
                             wi,
@@ -10516,7 +10516,7 @@ impl CraneShellView {
                 })
                 .finish(),
         )
-        .on_right_mouse_down(move |ctx, _app, pos| {
+        .on_right_mouse_down(move |ctx, _app, pos, _| {
             ctx.dispatch_typed_action(CraneShellAction::ShowFileMenu {
                 path: menu_path.clone(),
                 is_dir,
@@ -11089,7 +11089,7 @@ impl CraneShellView {
         let staged = f.staged;
         let has_unstaged = f.has_unstaged;
         EventHandler::new(row)
-            .on_right_mouse_down(move |ctx, _app, pos| {
+            .on_right_mouse_down(move |ctx, _app, pos, _| {
                 ctx.dispatch_typed_action(CraneShellAction::ShowChangeMenu {
                     path: menu_path.clone(),
                     staged,
