@@ -394,6 +394,8 @@ pub struct CraneShellView {
     /// so an event storm can never saturate the UI thread with per-project
     /// `git worktree list` shell-outs on the 250ms fast tick.
     fs_ref_poll_last: std::time::Instant,
+    /// Last Files-tree recheck; catches creations the watcher missed or delayed.
+    file_tree_poll_last: std::time::Instant,
     /// Debounce clock for background (non-active-repo) badge rescans —
     /// see `drain_fs_events`'s non-active block.
     bg_badge_last_scan: std::time::Instant,
@@ -2592,6 +2594,7 @@ impl CraneShellView {
             |this: &mut Self, _instant, vctx| {
                 guarded_tick(this, vctx, "fast", |this, vctx| {
                     this.drain_fs_events(vctx);
+                    this.poll_file_tree(vctx);
                     // Reload the Git Log graph when the Workspace switched while
                     // the dock is open (fs events don't fire on a checkout to a
                     // warm repo).
@@ -2699,6 +2702,7 @@ impl CraneShellView {
             git_log_gen: 0,
             git_log_last_reload: std::time::Instant::now(),
             fs_ref_poll_last: std::time::Instant::now(),
+            file_tree_poll_last: std::time::Instant::now(),
             bg_badge_last_scan: std::time::Instant::now(),
             pending_bg_roots: std::collections::HashSet::new(),
             git_log_selected: None,
@@ -9172,6 +9176,27 @@ impl CraneShellView {
 
     /// Rebuild the Files-tab tree rows for `root` (mtime-cached FS walk, no git)
     /// and colour each row from the current `file_status` / `dirty_dirs`.
+    fn poll_file_tree(&mut self, ctx: &mut ViewContext<Self>) {
+        if !self.show_right
+            || !self.files_tab
+            || self.file_tree_poll_last.elapsed() < std::time::Duration::from_secs(1)
+        {
+            return;
+        }
+        self.file_tree_poll_last = std::time::Instant::now();
+        let Some(root) = self.active_cwd.clone() else {
+            return;
+        };
+        let shape = |rows: &[file_tree::FileRow]| -> Vec<(PathBuf, bool)> {
+            rows.iter().map(|r| (r.path.clone(), r.expanded)).collect()
+        };
+        let before = shape(&self.file_rows);
+        self.rebuild_file_rows(&root);
+        if shape(&self.file_rows) != before {
+            ctx.notify();
+        }
+    }
+
     fn rebuild_file_rows(&mut self, root: &std::path::Path) {
         let skip = self.nested_repo_skip_set(root);
         let mut rows = file_tree::build_rows_with_skip(root, &self.expanded_dirs, &skip);

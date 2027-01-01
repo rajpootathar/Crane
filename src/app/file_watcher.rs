@@ -48,6 +48,9 @@ pub struct ChangeEvent {
 }
 
 const DEBOUNCE: Duration = Duration::from_millis(50);
+/// Upper bound on how long a bucket may be held while events keep arriving
+/// (a build writing `target/`), so a quiet-period debounce can't starve.
+const MAX_WAIT: Duration = Duration::from_millis(300);
 
 /// Owns the OS watcher + debouncer thread. The shell holds one of
 /// these for the session lifetime and drains the paired [`Receiver`].
@@ -263,7 +266,16 @@ struct RootBucket {
     created: bool,
     modified: bool,
     removed: bool,
+    first_seen: Option<Instant>,
     last_seen: Option<Instant>,
+}
+
+impl RootBucket {
+    fn deadline(&self) -> Option<Instant> {
+        let quiet = self.last_seen? + DEBOUNCE;
+        let cap = self.first_seen? + MAX_WAIT;
+        Some(quiet.min(cap))
+    }
 }
 
 fn run_debouncer(
@@ -279,7 +291,7 @@ fn run_debouncer(
         let now = Instant::now();
         let next_deadline = buckets
             .values()
-            .filter_map(|b| b.last_seen.map(|t| t + DEBOUNCE))
+            .filter_map(RootBucket::deadline)
             .min();
 
         let timeout = match next_deadline {
@@ -302,7 +314,9 @@ fn run_debouncer(
                     };
                     let bucket = buckets.entry(root).or_default();
                     bucket.paths.push(path.clone());
-                    bucket.last_seen = Some(Instant::now());
+                    let now = Instant::now();
+                    bucket.first_seen.get_or_insert(now);
+                    bucket.last_seen = Some(now);
                     match kind {
                         EventKind::Create(_) => bucket.created = true,
                         EventKind::Modify(_) => bucket.modified = true,
@@ -316,14 +330,11 @@ fn run_debouncer(
             Err(RecvTimeoutError::Disconnected) => return,
         }
 
-        // Flush any bucket whose quiet period has elapsed. A bucket
-        // that just got a new event resets its deadline.
+        // Flush once a bucket goes quiet, or has been held for MAX_WAIT.
         let now = Instant::now();
         let mut to_flush: Vec<PathBuf> = Vec::new();
         for (root, bucket) in buckets.iter() {
-            if let Some(t) = bucket.last_seen
-                && now.duration_since(t) >= DEBOUNCE
-            {
+            if bucket.deadline().is_some_and(|d| now >= d) {
                 to_flush.push(root.clone());
             }
         }
@@ -391,6 +402,17 @@ mod tests {
         assert!(!is_filtered(Path::new(
             "/repo/.git/worktrees/wt/refs/bisect/bad"
         )));
+    }
+
+    #[test]
+    fn bucket_flushes_by_max_wait_under_continuous_events() {
+        let t0 = Instant::now();
+        let mut b = RootBucket::default();
+        b.first_seen = Some(t0);
+        b.last_seen = Some(t0 + Duration::from_millis(290));
+        assert_eq!(b.deadline(), Some(t0 + MAX_WAIT));
+        b.last_seen = Some(t0 + Duration::from_millis(10));
+        assert_eq!(b.deadline(), Some(t0 + Duration::from_millis(10) + DEBOUNCE));
     }
 
     #[test]
